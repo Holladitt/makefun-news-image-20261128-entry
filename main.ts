@@ -1,25 +1,57 @@
+// The Day Desk — Saturday 28 November 2026 (news-image-20261128, v2).
+// Deterministic entrypoint: validates the bundled entry.png (PNG magic,
+// size <= 1 MiB, dimensions <= 1024x1024, read from the IHDR chunk) and
+// copies it byte-for-byte to the output directory. No network, no clock,
+// no randomness: the same input always produces the same output.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const src = join(here, "entry.png");
-
-// Validate the source image before copying: it must exist, be a real PNG
-// (8-byte PNG signature), and fit the 1 MiB deliverable limit.
-if (!existsSync(src)) {
-  throw new Error(`entry.png not found at ${src}`);
-}
-const stat = statSync(src);
 const MAX_BYTES = 1048576;
-if (stat.size > MAX_BYTES) {
-  throw new Error(`entry.png is ${stat.size} bytes, over the 1 MiB (${MAX_BYTES} byte) limit`);
-}
+const MAX_DIM = 1024;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const head = readFileSync(src).subarray(0, 8);
-if (head.length < 8 || !head.equals(PNG_MAGIC)) {
-  throw new Error(`entry.png is not a valid PNG (bad magic bytes)`);
+
+function fail(message: string): never {
+  throw new Error(`entry check failed: ${message}`);
 }
-mkdirSync(outDir, { recursive: true });
-copyFileSync(src, join(outDir, "entry.png"));
+
+function readIhdrDimensions(png: Buffer): { width: number; height: number } {
+  // PNG: 8-byte magic, then IHDR chunk (length 4 + "IHDR" 4 + width 4 + height 4).
+  if (png.length < 33) fail("file too short for a PNG header");
+  if (!png.subarray(0, 8).equals(PNG_MAGIC)) fail("bad PNG magic bytes");
+  if (png.toString("ascii", 12, 16) !== "IHDR") fail("first chunk is not IHDR");
+  return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+}
+
+function validateEntry(sourcePath: string): Buffer {
+  if (!existsSync(sourcePath)) fail(`missing entry image: ${sourcePath}`);
+  const bytes = readFileSync(sourcePath);
+  if (bytes.length > MAX_BYTES) {
+    fail(`entry.png is ${bytes.length} bytes, over the 1 MiB limit`);
+  }
+  const { width, height } = readIhdrDimensions(bytes);
+  if (width > MAX_DIM || height > MAX_DIM) {
+    fail(`entry.png is ${width}x${height}, over the 1024x1024 limit`);
+  }
+  return bytes;
+}
+
+function main(): void {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const sourcePath = join(here, "entry.png");
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  const outputPath = join(outputDir, "entry.png");
+
+  const bytes = validateEntry(sourcePath);
+  mkdirSync(outputDir, { recursive: true });
+  copyFileSync(sourcePath, outputPath);
+
+  // Re-read what was written and confirm it is byte-identical to the source.
+  const written = readFileSync(outputPath);
+  if (!written.equals(bytes)) fail("output differs from validated source");
+  if (statSync(outputPath).size !== bytes.length) fail("output size mismatch");
+  const { width, height } = readIhdrDimensions(written);
+  console.log(`entry.png OK: ${bytes.length} bytes, ${width}x${height}, copied to ${outputPath}`);
+}
+
+main();
